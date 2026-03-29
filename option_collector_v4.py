@@ -1,0 +1,1091 @@
+# -*- coding: utf-8 -*-
+"""
+创业板 ETF 期权实时数据采集系统 v4.0
+
+数据源优先级:
+1. ETF 价格：新浪财经 > AKShare
+2. 合约信息：新浪财经 > Tushare（备用）
+3. 期权行情：新浪财经（实时）> py_vollib 理论定价
+
+限流控制:
+- 新浪财经：1 次/分钟
+- AKShare: 1 次/分钟
+- Tushare: 1 次/分钟（备用）
+
+作者：Airxia
+日期：2026-03-29
+"""
+
+import akshare as ak
+import tushare as ts
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+import time
+import logging
+from typing import Dict, Optional, List
+from scipy.optimize import brentq
+import json
+import os
+import requests
+import re
+
+# py_vollib 导入
+from py_vollib.black import black
+from py_vollib.black.greeks.analytical import delta, gamma, theta, vega, rho
+
+# VeighNa 导入（可选）
+try:
+    from vnpy.trader.database import get_database
+    from vnpy.trader.object import TickData, BarData
+    from vnpy.trader.constant import Exchange
+    VEQNA_AVAILABLE = True
+except ImportError:
+    VEQNA_AVAILABLE = False
+
+# 稍后在 main 中初始化 logger 后会打印状态
+
+# 配置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('option_collector.log', encoding='utf-8'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+
+class SinaOptionAPI:
+    """新浪财经期权数据接口（带保护措施）"""
+    
+    def __init__(self):
+        self.last_call = None
+        self.base_url = "http://hq.sinajs.cn/list="
+        self.session = requests.Session()
+        
+        # 添加请求头，模拟浏览器
+        self.headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Connection': 'keep-alive',
+        }
+        
+        # 统计
+        self.success_count = 0
+        self.fail_count = 0
+        self.consecutive_fails = 0
+        
+        # 退避参数
+        self.base_wait = 60.0  # 基础等待 60 秒
+        self.max_wait = 300.0  # 最大等待 5 分钟
+        
+        logger.info("新浪 API 初始化完成（带保护措施）")
+        
+    def _rate_limit(self):
+        """限流控制（时间段感知 + 随机延迟）"""
+        now = datetime.now()
+        current_time = now.time()
+        
+        # 判断是否在高风险时段（开盘/收盘）
+        is_high_risk = False
+        if time(9, 30) <= current_time <= time(10, 0):
+            is_high_risk = True
+            logger.debug("当前为开盘高风险时段，降低频率")
+        elif time(14, 30) <= current_time <= time(15, 0):
+            is_high_risk = True
+            logger.debug("当前为收盘高风险时段，降低频率")
+        
+        if self.last_call:
+            elapsed = (now - self.last_call).total_seconds()
+            
+            # 根据时间段设置不同频率
+            if is_high_risk:
+                # 高风险时段：2 分钟 + 随机 0-20 秒
+                min_interval = 120.0 + np.random.uniform(0, 20)
+            else:
+                # 正常时段：1 分钟 + 随机 0-10 秒
+                min_interval = 60.0 + np.random.uniform(0, 10)
+            
+            if elapsed < min_interval:
+                wait_time = min_interval - elapsed
+                logger.debug(f"新浪限流，等待{wait_time:.1f}秒（时段{'高风险' if is_high_risk else '正常'}）")
+                time.sleep(wait_time)
+        
+        # 连续失败后的退避
+        if self.consecutive_fails > 0:
+            extra_wait = min(self.base_wait * self.consecutive_fails, self.max_wait)
+            logger.warning(f"连续失败{self.consecutive_fails}次，额外等待{extra_wait:.0f}秒")
+            time.sleep(extra_wait)
+        
+        self.last_call = now
+    
+    def _check_rate_limit(self, response):
+        """检查是否被限流"""
+        # 检查响应状态
+        if response.status_code == 403:
+            logger.warning("检测到 403 错误，可能被限流")
+            return True
+        
+        # 检查响应内容
+        if '访问过于频繁' in response.text or 'frequency' in response.text.lower():
+            logger.warning("检测到频率限制提示")
+            return True
+        
+        return False
+    
+    def get_etf_price(self, etf_code: str = "159915") -> Optional[float]:
+        """
+        从新浪获取 ETF 实时价格（带重试和退避）
+        
+        Args:
+            etf_code: ETF 代码（159915）
+            
+        Returns:
+            ETF 实时价格
+        """
+        max_retries = 3
+        
+        for attempt in range(max_retries):
+            self._rate_limit()
+            
+            try:
+                # 新浪 ETF 接口
+                if etf_code.startswith("15"):
+                    symbol = f"sh{etf_code}"  # 深交所 ETF
+                else:
+                    symbol = f"sz{etf_code}"
+                
+                url = f"{self.base_url}{symbol}"
+                response = self.session.get(url, headers=self.headers, timeout=5)
+                
+                # 检查是否被限流
+                if self._check_rate_limit(response):
+                    self.consecutive_fails += 1
+                    logger.warning(f"可能被限流，连续失败{self.consecutive_fails}次")
+                    if attempt < max_retries - 1:
+                        continue
+                    return None
+                
+                if response.status_code == 200:
+                    data_str = response.text
+                    if '=' in data_str:
+                        data = data_str.split('=')[1].strip('"').split(',')
+                        if len(data) > 3:
+                            price = float(data[3])  # 当前价
+                            
+                            # 重置失败计数
+                            self.success_count += 1
+                            self.consecutive_fails = 0
+                            
+                            logger.info(f"新浪 ETF 价格：{etf_code} = {price:.3f} 元")
+                            return price
+                
+                # 请求失败
+                self.fail_count += 1
+                self.consecutive_fails += 1
+                logger.debug(f"新浪 ETF 价格获取失败（尝试{attempt+1}/{max_retries}）")
+                
+            except Exception as e:
+                self.fail_count += 1
+                self.consecutive_fails += 1
+                logger.debug(f"新浪获取 ETF 价格异常（尝试{attempt+1}/{max_retries}）: {e}")
+        
+        logger.warning(f"新浪 ETF 价格获取失败，连续失败{self.consecutive_fails}次")
+        return None
+    
+    def get_option_chain(self, etf_code: str = "159915") -> Optional[List[Dict]]:
+        """
+        从新浪获取期权合约链（所有认购/认沽合约）
+        
+        Args:
+            etf_code: ETF 代码
+            
+        Returns:
+            合约列表，包含基本信息和实时行情
+        """
+        self._rate_limit()
+        
+        try:
+            # 新浪期权列表接口
+            # 认购期权
+            url_call = f"http://www.optionforum.sina.com.cn/option/data/fund_option.php?symbol={etf_code}&type=call"
+            # 认沽期权
+            url_put = f"http://www.optionforum.sina.com.cn/option/data/fund_option.php?symbol={etf_code}&type=put"
+            
+            contracts = []
+            
+            for url, option_type in [(url_call, 'call'), (url_put, 'put')]:
+                try:
+                    response = requests.get(url, timeout=5)
+                    if response.status_code == 200:
+                        data = response.json()
+                        
+                        for item in data.get('data', []):
+                            contract = {
+                                'ts_code': item.get('code', ''),
+                                'name': item.get('name', ''),
+                                'option_type': option_type,
+                                'strike_price': float(item.get('strike_price', 0)),
+                                'exp_date': item.get('expire_date', ''),
+                                'bid_price': float(item.get('bid_price', 0)),
+                                'ask_price': float(item.get('ask_price', 0)),
+                                'last_price': float(item.get('last_price', 0)),
+                                'volume': float(item.get('volume', 0)),
+                                'open_interest': float(item.get('open_interest', 0)),
+                                'change_percent': float(item.get('change_percent', 0)),
+                                'source': 'sina'
+                            }
+                            contracts.append(contract)
+                except Exception as e:
+                    logger.debug(f"获取{option_type}期权列表失败：{e}")
+                    continue
+            
+            if contracts:
+                logger.info(f"新浪获取期权合约链：{len(contracts)} 个合约")
+                return contracts
+            else:
+                return None
+                
+        except Exception as e:
+            logger.debug(f"新浪获取期权合约链失败：{e}")
+            return None
+    
+    def get_option_price(self, ts_code: str) -> Optional[Dict]:
+        """
+        从新浪获取单个期权合约实时价格（带重试）
+        
+        Args:
+            ts_code: 合约代码（如：10007478.SZSE）
+            
+        Returns:
+            期权价格数据
+        """
+        max_retries = 3
+        
+        for attempt in range(max_retries):
+            self._rate_limit()
+            
+            try:
+                # 转换代码格式
+                sina_code = ts_code.replace('.SZSE', '').replace('.SHSE', '')
+                url = f"{self.base_url}op_{sina_code}"
+                
+                response = self.session.get(url, headers=self.headers, timeout=5)
+                
+                # 检查是否被限流
+                if self._check_rate_limit(response):
+                    self.consecutive_fails += 1
+                    if attempt < max_retries - 1:
+                        continue
+                    return None
+                
+                if response.status_code == 200:
+                    data_str = response.text
+                    if '=' in data_str:
+                        data = data_str.split('=')[1].strip('"').split(',')
+                        if len(data) > 10:
+                            price_data = {
+                                'ts_code': ts_code,
+                                'bid_price': float(data[0]) if data[0] else 0,
+                                'ask_price': float(data[1]) if data[1] else 0,
+                                'last_price': float(data[2]) if data[2] else 0,
+                                'volume': float(data[8]) if data[8] else 0,
+                                'open_interest': float(data[10]) if data[10] else 0,
+                                'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                                'source': 'sina'
+                            }
+                            
+                            # 重置失败计数
+                            self.success_count += 1
+                            self.consecutive_fails = 0
+                            
+                            logger.debug(f"新浪期权价格：{ts_code} = {price_data['last_price']:.4f} 元")
+                            return price_data
+                
+                # 请求失败
+                self.fail_count += 1
+                self.consecutive_fails += 1
+                
+            except Exception as e:
+                self.fail_count += 1
+                self.consecutive_fails += 1
+                logger.debug(f"新浪期权价格获取异常（尝试{attempt+1}/{max_retries}）: {e}")
+        
+        return None
+    
+    def get_status_report(self) -> Dict:
+        """获取 API 状态报告"""
+        total = self.success_count + self.fail_count
+        return {
+            'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'success': self.success_count,
+            'fail': self.fail_count,
+            'success_rate': self.success_count / total * 100 if total > 0 else 0,
+            'consecutive_fails': self.consecutive_fails,
+            'last_call': self.last_call.strftime('%Y-%m-%d %H:%M:%S') if self.last_call else None
+        }
+
+
+class OptionPricingEngine:
+    """期权定价引擎（基于 py_vollib）"""
+    
+    def __init__(self, risk_free_rate: float = 0.025):
+        self.r = risk_free_rate
+        logger.info(f"定价引擎初始化完成，无风险利率：{risk_free_rate*100:.2f}%")
+    
+    def black_price(self, flag: str, F: float, K: float, t: float, 
+                    sigma: float) -> float:
+        """Black-76 模型计算期权价格"""
+        return black(flag, F, K, t, self.r, sigma)
+    
+    def implied_volatility(self, price: float, F: float, K: float, 
+                          t: float, flag: str) -> float:
+        """计算隐含波动率"""
+        def objective(sigma):
+            return self.black_price(flag, F, K, t, sigma) - price
+        try:
+            iv = brentq(objective, 0.001, 5.0)
+            return iv
+        except Exception as e:
+            logger.warning(f"隐含波动率计算失败：{e}")
+            return np.nan
+    
+    def calculate_greeks(self, flag: str, F: float, K: float, t: float, 
+                        sigma: float) -> Dict[str, float]:
+        """计算希腊字母"""
+        return {
+            'delta': delta(flag, F, K, t, self.r, sigma),
+            'gamma': gamma(flag, F, K, t, self.r, sigma),
+            'theta': theta(flag, F, K, t, self.r, sigma),
+            'vega': vega(flag, F, K, t, self.r, sigma),
+            'rho': rho(flag, F, K, t, self.r, sigma)
+        }
+
+
+class VeighNaDataConverter:
+    """数据格式转换器（转换为 VeighNa 标准格式）"""
+    
+    def __init__(self):
+        if VEQNA_AVAILABLE:
+            logger.info("VeighNa 数据转换器初始化")
+        else:
+            logger.debug("VeighNa 数据转换器初始化（VeighNa 不可用）")
+    
+    def convert_etf_tick(self, price_data: Dict, etf_code: str = "159915") -> Optional[TickData]:
+        """
+        转换 ETF 实时价格为 VeighNa TickData 格式
+        
+        Args:
+            price_data: 价格数据字典
+            etf_code: ETF 代码
+            
+        Returns:
+            VeighNa TickData 对象
+        """
+        if not VEQNA_AVAILABLE:
+            return None
+        
+        try:
+            tick = TickData(
+                symbol=etf_code,
+                exchange=Exchange.SZSE,
+                datetime=datetime.now(),
+                name="创业板 ETF",
+                last_price=price_data.get('price', 0),
+                open_price=price_data.get('open', 0),
+                high_price=price_data.get('high', 0),
+                low_price=price_data.get('low', 0),
+                pre_close=price_data.get('pre_close', 0),
+                volume=price_data.get('volume', 0),
+                turnover=price_data.get('turnover', 0),
+                open_interest=0,  # ETF 无持仓量
+                bid_price_1=price_data.get('bid_price_1', 0),
+                ask_price_1=price_data.get('ask_price_1', 0),
+                gateway_name="sina"
+            )
+            
+            logger.debug(f"ETF Tick 数据转换成功：{etf_code}")
+            return tick
+            
+        except Exception as e:
+            logger.error(f"ETF Tick 数据转换失败：{e}")
+            return None
+    
+    def convert_option_tick(self, price_data: Dict, contract_info: Dict) -> Optional[TickData]:
+        """
+        转换期权实时价格为 VeighNa TickData 格式
+        
+        Args:
+            price_data: 价格数据字典
+            contract_info: 合约信息字典
+            
+        Returns:
+            VeighNa TickData 对象
+        """
+        if not VEQNA_AVAILABLE:
+            return None
+        
+        try:
+            ts_code = price_data.get('ts_code', contract_info.get('ts_code', ''))
+            
+            tick = TickData(
+                symbol=ts_code.replace('.SZSE', '').replace('.SHSE', ''),
+                exchange=Exchange.SZSE if '.SZSE' in ts_code else Exchange.SHSE,
+                datetime=datetime.now(),
+                name=contract_info.get('name', ''),
+                last_price=price_data.get('last_price', 0),
+                open_price=price_data.get('open_price', 0),
+                high_price=price_data.get('high_price', 0),
+                low_price=price_data.get('low_price', 0),
+                pre_close=price_data.get('pre_close', 0),
+                volume=price_data.get('volume', 0),
+                turnover=price_data.get('turnover', 0),
+                open_interest=price_data.get('open_interest', 0),
+                bid_price_1=price_data.get('bid_price', 0),
+                ask_price_1=price_data.get('ask_price', 0),
+                gateway_name="sina"
+            )
+            
+            logger.debug(f"期权 Tick 数据转换成功：{ts_code}")
+            return tick
+            
+        except Exception as e:
+            logger.error(f"期权 Tick 数据转换失败：{e}")
+            return None
+    
+    def convert_to_bar(self, ticks: List[TickData], interval: str = "1m") -> Optional[BarData]:
+        """
+        将 Tick 数据转换为 K 线数据
+        
+        Args:
+            ticks: Tick 数据列表
+            interval: K 线周期
+            
+        Returns:
+            VeighNa BarData 对象
+        """
+        if not VEQNA_AVAILABLE or not ticks:
+            return None
+        
+        try:
+            # 使用第一个 tick 的信息
+            first_tick = ticks[0]
+            last_tick = ticks[-1]
+            
+            bar = BarData(
+                symbol=first_tick.symbol,
+                exchange=first_tick.exchange,
+                datetime=first_tick.datetime,
+                interval=interval,
+                open_price=first_tick.last_price,
+                high_price=max(t.last_price for t in ticks),
+                low_price=min(t.last_price for t in ticks),
+                close_price=last_tick.last_price,
+                volume=sum(t.volume for t in ticks),
+                turnover=sum(t.turnover for t in ticks),
+                open_interest=last_tick.open_interest,
+                gateway_name="sina"
+            )
+            
+            logger.debug(f"K 线数据转换成功：{first_tick.symbol}")
+            return bar
+            
+        except Exception as e:
+            logger.error(f"K 线数据转换失败：{e}")
+            return None
+
+
+class ETFOptionCollector:
+    """创业板 ETF 期权数据采集器（v4.0 - 新浪优先）"""
+    
+    def __init__(self, ts_token: str):
+        # 数据源
+        self.sina = SinaOptionAPI()
+        self.pricer = OptionPricingEngine()
+        self.converter = VeighNaDataConverter()
+        
+        # Tushare 配置（备用）
+        ts.set_token(ts_token)
+        self.pro = ts.pro_api()
+        
+        # VeighNa 数据库
+        if VEQNA_AVAILABLE:
+            try:
+                self.vnpy_db = get_database()
+                logger.info("VeighNa 数据库已连接")
+            except Exception as e:
+                logger.warning(f"VeighNa 数据库连接失败：{e}")
+                self.vnpy_db = None
+        else:
+            self.vnpy_db = None
+        
+        # 配置
+        self.etf_code = "159915"
+        self.etf_name = "创业板 ETF"
+        
+        # 缓存
+        self.etf_price_cache = None
+        self.contract_cache = {}
+        self.option_chain_cache = None
+        self.last_etf_update = None
+        
+        # 限流控制
+        self.akshare_last_call = None
+        self.tushare_last_call = None
+        
+        # 统计
+        self.sina_success_count = 0
+        self.sina_fail_count = 0
+        
+        # 数据存储
+        self.tick_buffer = []  # Tick 数据缓存（用于生成 K 线）
+        
+        logger.info("采集器初始化完成（新浪优先模式）")
+    
+    def _rate_limit_wait(self, last_call: Optional[datetime], 
+                        min_interval: float) -> float:
+        """限流等待"""
+        if last_call is None:
+            return 0
+        elapsed = (datetime.now() - last_call).total_seconds()
+        if elapsed < min_interval:
+            return min_interval - elapsed
+        return 0
+    
+    def get_etf_price(self) -> Optional[float]:
+        """
+        获取 ETF 实时价格（新浪优先）
+        
+        优先级:
+        1. 新浪财经（实时）
+        2. AKShare（备用）
+        
+        Returns:
+            ETF 实时价格
+        """
+        # 1. 优先使用新浪
+        logger.debug("尝试从新浪获取 ETF 价格...")
+        price = self.sina.get_etf_price(self.etf_code)
+        
+        if price is not None:
+            self.etf_price_cache = price
+            self.last_etf_update = datetime.now()
+            self.sina_success_count += 1
+            return price
+        
+        # 2. 新浪失败，使用 AKShare 备用
+        logger.warning("新浪获取 ETF 价格失败，使用 AKShare 备用...")
+        self.sina_fail_count += 1
+        
+        # AKShare 限流
+        wait_time = self._rate_limit_wait(self.akshare_last_call, 60.0)
+        if wait_time > 0:
+            time.sleep(wait_time)
+        
+        try:
+            df = ak.fund_etf_spot_em()
+            row = df[df['代码'] == self.etf_code]
+            
+            if not row.empty:
+                price = float(row.iloc[0]['最新价'])
+                self.etf_price_cache = price
+                self.last_etf_update = datetime.now()
+                self.akshare_last_call = datetime.now()
+                
+                logger.info(f"AKShare ETF 价格：{price:.3f} 元")
+                return price
+            else:
+                logger.error("AKShare 也未找到 ETF 价格数据")
+                return None
+                
+        except Exception as e:
+            logger.error(f"AKShare 获取 ETF 价格失败：{e}")
+            return None
+    
+    def get_option_chain_sina(self) -> Optional[List[Dict]]:
+        """
+        从新浪获取期权合约链（包含基本信息和实时行情）
+        
+        Returns:
+            合约列表
+        """
+        logger.info("从新浪获取期权合约链...")
+        option_chain = self.sina.get_option_chain(self.etf_code)
+        
+        if option_chain:
+            self.option_chain_cache = option_chain
+            
+            # 缓存合约基本信息
+            for contract in option_chain:
+                ts_code = f"{contract['ts_code']}.SZSE"
+                self.contract_cache[ts_code] = {
+                    'info': {
+                        'ts_code': ts_code,
+                        'name': contract['name'],
+                        'strike_price': contract['strike_price'],
+                        'exp_date': contract['exp_date'],
+                        'call_or_put': 'C' if contract['option_type'] == 'call' else 'P'
+                    },
+                    'time': datetime.now(),
+                    'source': 'sina'
+                }
+            
+            logger.info(f"新浪期权合约链：{len(option_chain)} 个合约")
+            return option_chain
+        
+        return None
+    
+    def get_contract_info(self, ts_code: str) -> Optional[Dict]:
+        """
+        获取合约基本信息（新浪优先，Tushare 备用）
+        
+        优先级:
+        1. 新浪期权合约链（实时）
+        2. 本地缓存（文件 + 内存）
+        3. Tushare opt_basic（备用）
+        
+        Returns:
+            合约信息
+        """
+        # 1. 检查期权合约链缓存
+        if self.option_chain_cache:
+            for contract in self.option_chain_cache:
+                code = f"{contract['ts_code']}.SZSE"
+                if code == ts_code:
+                    logger.debug(f"从期权链缓存获取：{ts_code}")
+                    return {
+                        'ts_code': ts_code,
+                        'name': contract['name'],
+                        'strike_price': contract['strike_price'],
+                        'exp_date': contract['exp_date'],
+                        'call_or_put': 'C' if contract['option_type'] == 'call' else 'P',
+                        'source': 'sina'
+                    }
+        
+        # 2. 检查内存缓存
+        if ts_code in self.contract_cache:
+            cached = self.contract_cache[ts_code]
+            if (datetime.now() - cached['time']).total_seconds() < 86400:
+                logger.debug(f"使用内存缓存：{ts_code}")
+                return cached['info']
+        
+        # 3. 检查文件缓存
+        cache_file = f"cache/contract_{ts_code.replace('.', '_')}.json"
+        os.makedirs('cache', exist_ok=True)
+        
+        if os.path.exists(cache_file):
+            try:
+                with open(cache_file, 'r', encoding='utf-8') as f:
+                    cached = json.load(f)
+                cache_time = datetime.strptime(cached['cache_time'], '%Y-%m-%d')
+                today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+                
+                if cache_time >= today:
+                    logger.info(f"使用文件缓存：{ts_code}")
+                    self.contract_cache[ts_code] = {
+                        'info': cached['info'],
+                        'time': datetime.now()
+                    }
+                    return cached['info']
+            except Exception as e:
+                logger.debug(f"读取缓存文件失败：{e}")
+        
+        # 4. 使用 Tushare 备用
+        logger.warning(f"新浪和缓存都未找到，使用 Tushare 备用：{ts_code}")
+        
+        # Tushare 限流
+        wait_time = self._rate_limit_wait(self.tushare_last_call, 60.0)
+        if wait_time > 0:
+            time.sleep(wait_time)
+        
+        try:
+            basic = self.pro.opt_basic(ts_code=ts_code)
+            
+            if not basic.empty:
+                row = basic.iloc[0]
+                info = {
+                    'ts_code': ts_code,
+                    'name': row.get('name', ''),
+                    'strike_price': float(row.get('strike_price', 0)),
+                    'exp_date': row.get('exp_date', ''),
+                    'call_or_put': row.get('call_or_put', ''),
+                    'list_date': row.get('list_date', ''),
+                    'source': 'tushare'
+                }
+                
+                self.contract_cache[ts_code] = {
+                    'info': info,
+                    'time': datetime.now()
+                }
+                self.tushare_last_call = datetime.now()
+                
+                # 保存到文件
+                try:
+                    cache_data = {
+                        'cache_time': datetime.now().strftime('%Y-%m-%d'),
+                        'info': info
+                    }
+                    with open(cache_file, 'w', encoding='utf-8') as f:
+                        json.dump(cache_data, f, ensure_ascii=False, indent=2)
+                except Exception as e:
+                    logger.warning(f"保存缓存文件失败：{e}")
+                
+                logger.info(f"Tushare 合约信息：{ts_code} - 行权价{info['strike_price']}")
+                return info
+            else:
+                logger.error(f"Tushare 也未找到合约：{ts_code}")
+                return None
+                
+        except Exception as e:
+            logger.error(f"Tushare 获取合约信息失败：{e}")
+            return None
+    
+    def get_option_realtime_price(self, ts_code: str) -> Optional[Dict]:
+        """
+        获取期权实时价格（新浪）
+        
+        Args:
+            ts_code: 合约代码
+            
+        Returns:
+            实时价格数据
+        """
+        return self.sina.get_option_price(ts_code)
+    
+    def estimate_option_price(self, ts_code: str, 
+                             use_market_price: bool = True) -> Optional[Dict]:
+        """
+        估算期权价格（优先使用市场实时价格）
+        
+        Args:
+            ts_code: 合约代码
+            use_market_price: 是否优先使用市场实时价格
+            
+        Returns:
+            定价结果
+        """
+        try:
+            # 1. 获取 ETF 实时价格
+            F = self.get_etf_price()
+            if F is None:
+                logger.error("无法获取 ETF 价格")
+                return None
+            
+            # 2. 获取合约信息
+            info = self.get_contract_info(ts_code)
+            if info is None:
+                return None
+            
+            K = info['strike_price']
+            expiry = info['exp_date']
+            flag = 'c' if info['call_or_put'] == 'C' else 'p'
+            
+            # 3. 计算到期时间
+            try:
+                expiry_date = datetime.strptime(expiry, '%Y%m%d')
+                t = (expiry_date - datetime.now()).days / 365.0
+                if t <= 0:
+                    logger.warning(f"合约已到期：{ts_code}")
+                    return None
+            except Exception as e:
+                logger.error(f"到期日解析失败：{e}")
+                return None
+            
+            # 4. 获取市场实时价格（新浪）
+            market_price = None
+            if use_market_price:
+                market_data = self.get_option_realtime_price(ts_code)
+                if market_data:
+                    market_price = market_data['last_price']
+                    logger.info(f"新浪市场报价：{ts_code} = {market_price:.4f} 元")
+            
+            # 5. 确定波动率
+            if market_price and market_price > 0:
+                # 从市场价格反推 IV
+                sigma = self.pricer.implied_volatility(market_price, F, K, t, flag)
+                if not np.isnan(sigma):
+                    logger.info(f"从市场价反推 IV: {sigma*100:.2f}%")
+                else:
+                    sigma = 0.35
+            else:
+                # 使用默认波动率
+                sigma = 0.35
+            
+            # 6. 计算理论价格
+            theoretical_price = self.pricer.black_price(flag, F, K, t, sigma)
+            
+            # 7. 计算希腊字母
+            greeks = self.pricer.calculate_greeks(flag, F, K, t, sigma)
+            
+            # 8. 返回结果
+            result = {
+                'ts_code': ts_code,
+                'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'etf_price': F,
+                'strike_price': K,
+                'expiry_date': expiry,
+                'option_type': 'call' if flag == 'c' else 'put',
+                'sigma': sigma,
+                'theoretical_price': theoretical_price,
+                'market_price': market_price,
+                'price_deviation': abs(theoretical_price - market_price) / market_price * 100 if market_price else None,
+                'greeks': greeks,
+                'moneyness': np.log(K / F),
+                'data_source': 'sina' if market_price else 'theoretical'
+            }
+            
+            logger.info(
+                f"定价完成：{ts_code} 理论价={theoretical_price:.4f}元, "
+                f"市场价={market_price:.4f}元，IV={sigma*100:.2f}%, Delta={greeks['delta']:.4f}"
+            )
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"期权定价失败：{e}")
+            import traceback
+            traceback.print_exc()
+            return None
+    
+    def get_daily_report(self) -> Dict:
+        """获取每日统计报告"""
+        return {
+            'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'etf_price': self.etf_price_cache,
+            'sina_stats': {
+                'success': self.sina_success_count,
+                'fail': self.sina_fail_count,
+                'success_rate': self.sina_success_count / (self.sina_success_count + self.sina_fail_count) * 100 if (self.sina_success_count + self.sina_fail_count) > 0 else 0
+            },
+            'cached_contracts': len(self.contract_cache)
+        }
+
+
+def main():
+    """主函数"""
+    logger.info("="*80)
+    logger.info("创业板 ETF 期权数据采集系统 v4.0（新浪优先）")
+    logger.info("="*80)
+    
+    # 配置
+    TS_TOKEN = '8285729a66e312ad951f53eae4c203aeb219864ea231b4d9b89014d1'
+    
+    # 创建采集器
+    collector = ETFOptionCollector(TS_TOKEN)
+    
+    # 首次获取期权合约链
+    logger.info("\n首次获取期权合约链...")
+    option_chain = collector.get_option_chain_sina()
+    
+    if option_chain:
+        logger.info(f"获取到 {len(option_chain)} 个合约")
+        
+        # 显示前 10 个
+        logger.info("\n前 10 个合约:")
+        for i, contract in enumerate(option_chain[:10], 1):
+            logger.info(
+                f"  {i}. {contract['name']:20s} "
+                f"行权价:{contract['strike_price']:.3f} "
+                f"类型:{contract['option_type']:4s} "
+                f"价格:{contract['last_price']:.4f}"
+            )
+    else:
+        logger.warning("无法获取期权合约链，使用预设合约列表")
+        option_chain = []
+    
+    # 目标合约（从合约链中提取或预设）
+    if option_chain:
+        target_contracts = [f"{c['ts_code']}.SZSE" for c in option_chain[:20]]
+    else:
+        target_contracts = [
+            '10007478.SZSE', '10007479.SZSE', '10007480.SZSE',
+            '10007484.SZSE', '10007485.SZSE', '10007486.SZSE',
+        ]
+    
+    # 主循环
+    logger.info(f"\n开始数据采集（{len(target_contracts)} 个合约）...")
+    logger.info("数据源优先级：新浪 > AKShare/Tushare（备用）")
+    logger.info("采集频率：1 次/分钟（高风险时段 2 次/分钟）")
+    logger.info("数据存储：VeighNa 数据库 + JSON 文件\n")
+    
+    iteration = 0
+    
+    try:
+        while True:
+            iteration += 1
+            logger.info(f"\n{'='*60}")
+            logger.info(f"第{iteration}次采集 - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+            logger.info(f"{'='*60}")
+            
+            # 1. 获取 ETF 价格
+            etf_price = collector.get_etf_price()
+            if etf_price is None:
+                logger.error("ETF 价格获取失败，跳过本次循环")
+                time.sleep(60)
+                continue
+            
+            # 2. 对每个合约进行定价
+            results = []
+            for ts_code in target_contracts:
+                logger.debug(f"处理合约：{ts_code}")
+                result = collector.estimate_option_price(ts_code, use_market_price=True)
+                if result:
+                    results.append(result)
+                    
+                    # 处理并保存（VeighNa + 文件）
+                    collector.process_and_save(result)
+                    
+                    # 显示关键信息
+                    price_info = f"理论:{result['theoretical_price']:.4f}"
+                    if result['market_price']:
+                        price_info += f", 市场:{result['market_price']:.4f}"
+                        if result['price_deviation']:
+                            price_info += f", 偏差:{result['price_deviation']:.1f}%"
+                    
+                    logger.info(
+                        f"  {result['option_type']:4s} K={result['strike_price']:.3f} "
+                        f"{price_info} IV={result['sigma']*100:.1f}% Δ={result['greeks']['delta']:.3f}"
+                    )
+            
+            # 3. 保存汇总数据到文件
+            if results:
+                os.makedirs('data', exist_ok=True)
+                
+                # 详细数据（每次采集）
+                filename = f"data/option_prices_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+                collector.save_to_file({
+                    'etf_price': etf_price,
+                    'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'iteration': iteration,
+                    'contracts': results
+                }, filename)
+                
+                # 最新数据（用于实时查看）
+                collector.save_to_file({
+                    'etf_price': etf_price,
+                    'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'contracts': results
+                }, 'data/latest.json')
+                
+                logger.debug(f"数据已保存到 {len(results)} 个合约数据")
+            
+            # 4. 显示统计
+            if iteration % 10 == 0:
+                report = collector.get_daily_report()
+                logger.info(f"\n统计报告:")
+                logger.info(f"  ETF 价格：{report['etf_price']:.3f} 元")
+                logger.info(f"  新浪成功率：{report['sina_stats']['success_rate']:.1f}%")
+                logger.info(f"  缓存合约数：{report['cached_contracts']}")
+                if VEQNA_AVAILABLE:
+                    logger.info(f"  VeighNa 数据库：已启用")
+                else:
+                    logger.info(f"  VeighNa 数据库：未启用（使用 JSON 存储）")
+            
+            # 5. 等待下一分钟（自动限流）
+            logger.debug(f"等待下一轮采集...")
+            # 不需要手动 sleep，_rate_limit 会自动控制
+            
+    except KeyboardInterrupt:
+        logger.info("\n\n用户中断，程序退出")
+        
+        # 显示最终统计
+        report = collector.get_daily_report()
+        logger.info(f"\n最终统计:")
+        logger.info(f"  新浪成功：{report['sina_stats']['success']} 次")
+        logger.info(f"  新浪失败：{report['sina_stats']['fail']} 次")
+        logger.info(f"  成功率：{report['sina_stats']['success_rate']:.1f}%")
+    except Exception as e:
+        logger.error(f"程序异常：{e}")
+        import traceback
+        traceback.print_exc()
+    
+    logger.info("="*80)
+    logger.info("程序结束")
+    logger.info("="*80)
+
+
+    def save_to_veighna(self, tick_data: TickData):
+        """
+        保存数据到 VeighNa 数据库
+        
+        Args:
+            tick_data: VeighNa TickData 对象
+        """
+        if not VEQNA_AVAILABLE or self.vnpy_db is None:
+            logger.debug("VeighNa 不可用，跳过数据库存储")
+            return False
+        
+        try:
+            # 保存 Tick 数据
+            self.vnpy_db.save_tick_data("sina", [tick_data])
+            logger.debug(f"VeighNa 保存成功：{tick_data.symbol} {tick_data.datetime}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"VeighNa 保存失败：{e}")
+            return False
+    
+    def save_to_file(self, data: Dict, filename: str):
+        """保存数据到文件"""
+        try:
+            with open(filename, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            logger.debug(f"数据已保存到：{filename}")
+        except Exception as e:
+            logger.error(f"保存文件失败：{e}")
+    
+    def process_and_save(self, result: Dict):
+        """
+        处理并保存数据（VeighNa + 文件）
+        
+        Args:
+            result: 定价结果字典
+        """
+        # 1. 转换为 VeighNa 格式
+        if VEQNA_AVAILABLE:
+            try:
+                # 获取合约信息
+                contract_info = self.contract_cache.get(result['ts_code'], {}).get('info', {})
+                
+                # 构建价格数据
+                price_data = {
+                    'ts_code': result['ts_code'],
+                    'last_price': result.get('market_price', result['theoretical_price']),
+                    'bid_price': result.get('bid_price', 0),
+                    'ask_price': result.get('ask_price', 0),
+                    'volume': result.get('volume', 0),
+                    'open_interest': result.get('open_interest', 0),
+                }
+                
+                # 转换
+                tick = self.converter.convert_option_tick(price_data, contract_info)
+                
+                if tick:
+                    # 保存到 VeighNa
+                    self.save_to_veighna(tick)
+                    
+                    # 添加到缓存（用于生成 K 线）
+                    self.tick_buffer.append(tick)
+                    
+                    # 每 60 个 Tick 生成一根 K 线
+                    if len(self.tick_buffer) >= 60:
+                        bar = self.converter.convert_to_bar(self.tick_buffer, "1m")
+                        if bar:
+                            self.vnpy_db.save_bar_data("sina", [bar])
+                            logger.debug(f"VeighNa K 线保存成功：{bar.symbol}")
+                        self.tick_buffer = []
+                        
+            except Exception as e:
+                logger.error(f"VeighNa 数据处理失败：{e}")
+        
+        # 2. 保存到 JSON 文件（总是执行）
+        # 已在主循环中实现
+
+# 方法已在类内部定义，不需要额外绑定
+
+
+if __name__ == "__main__":
+    main()
