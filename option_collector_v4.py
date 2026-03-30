@@ -20,8 +20,8 @@ import akshare as ak
 import tushare as ts
 import pandas as pd
 import numpy as np
-from datetime import datetime, timedelta
-import time
+from datetime import datetime, timedelta, time
+import time as time_module
 import logging
 from typing import Dict, Optional, List
 from scipy.optimize import brentq
@@ -84,43 +84,110 @@ class SinaOptionAPI:
         
         logger.info("新浪 API 初始化完成（带保护措施）")
         
+    def _is_trading_time(self) -> bool:
+        """
+        判断是否在交易时间内
+        
+        Returns:
+            True: 交易时间，False: 非交易时间（午休/盘后）
+        """
+        now = datetime.now().time()
+        
+        # 上午交易时段 9:30-11:30
+        if time(9, 30) <= now <= time(11, 30):
+            return True
+        # 下午交易时段 13:00-15:00
+        if time(13, 0) <= now <= time(15, 0):
+            return True
+        
+        return False
+    
+    def _get_current_period(self) -> str:
+        """
+        获取当前时间段类型
+        
+        Returns:
+            时间段类型：'trading' | 'lunch_break' | 'pre_market' | 'after_market'
+        """
+        now = datetime.now().time()
+        
+        if time(9, 30) <= now <= time(11, 30):
+            return 'trading_am'  # 上午交易
+        elif time(11, 30) < now < time(13, 0):
+            return 'lunch_break'  # 午休
+        elif time(13, 0) <= now <= time(15, 0):
+            return 'trading_pm'  # 下午交易
+        elif now < time(9, 30):
+            return 'pre_market'  # 盘前
+        else:
+            return 'after_market'  # 盘后
+    
     def _rate_limit(self):
         """限流控制（时间段感知 + 随机延迟）"""
         now = datetime.now()
         current_time = now.time()
         
-        # 判断是否在高风险时段（开盘/收盘）
-        is_high_risk = False
-        if time(9, 30) <= current_time <= time(10, 0):
-            is_high_risk = True
-            logger.debug("当前为开盘高风险时段，降低频率")
-        elif time(14, 30) <= current_time <= time(15, 0):
-            is_high_risk = True
-            logger.debug("当前为收盘高风险时段，降低频率")
+        # 获取当前时段
+        period = self._get_current_period()
         
         if self.last_call:
             elapsed = (now - self.last_call).total_seconds()
             
-            # 根据时间段设置不同频率
-            if is_high_risk:
-                # 高风险时段：2 分钟 + 随机 0-20 秒
+            # 根据时段设置采集频率
+            if period == 'lunch_break':
+                # 午休时段：不采集，等待到 13:00
+                min_interval = 999999.0  # 极大值，实际由主循环判断跳过
+                logger.info(f"⏸️ 午休时间（11:30-13:00），暂停采集")
+            elif period == 'pre_market':
+                # 盘前：等待到 9:30
+                min_interval = 600.0 + np.random.uniform(0, 60)
+                logger.info(f"🌅 盘前时间，降低采集频率至 10 分钟/次")
+            elif period == 'after_market':
+                # 盘后：等待到次日 9:30
+                min_interval = 600.0 + np.random.uniform(0, 60)
+                logger.info(f"🌙 盘后时间，降低采集频率至 10 分钟/次")
+            elif time(9, 30) <= current_time <= time(10, 0):
+                # 开盘高风险时段：2 分钟 + 随机 0-20 秒
                 min_interval = 120.0 + np.random.uniform(0, 20)
+                logger.debug("当前为开盘高风险时段，降低频率")
+            elif time(14, 30) <= current_time <= time(15, 0):
+                # 收盘高风险时段：2 分钟 + 随机 0-20 秒
+                min_interval = 120.0 + np.random.uniform(0, 20)
+                logger.debug("当前为收盘高风险时段，降低频率")
             else:
-                # 正常时段：1 分钟 + 随机 0-10 秒
+                # 正常交易时段：1 分钟 + 随机 0-10 秒
                 min_interval = 60.0 + np.random.uniform(0, 10)
             
             if elapsed < min_interval:
                 wait_time = min_interval - elapsed
-                logger.debug(f"新浪限流，等待{wait_time:.1f}秒（时段{'高风险' if is_high_risk else '正常'}）")
-                time.sleep(wait_time)
+                logger.debug(f"限流等待{wait_time:.1f}秒（时段：{period}）")
+                time_module.sleep(wait_time)
         
         # 连续失败后的退避
         if self.consecutive_fails > 0:
             extra_wait = min(self.base_wait * self.consecutive_fails, self.max_wait)
             logger.warning(f"连续失败{self.consecutive_fails}次，额外等待{extra_wait:.0f}秒")
-            time.sleep(extra_wait)
+            time_module.sleep(extra_wait)
         
         self.last_call = now
+    
+    def should_skip_collection(self) -> tuple[bool, str]:
+        """
+        判断是否应该跳过本次采集
+        
+        Returns:
+            (skip, reason): 是否跳过 + 原因
+        """
+        period = self._get_current_period()
+        
+        if period == 'lunch_break':
+            return True, "午休时间（11:30-13:00）"
+        elif period == 'pre_market':
+            return True, "盘前时间（未到 9:30）"
+        elif period == 'after_market':
+            return True, "盘后时间（已过 15:00）"
+        
+        return False, "交易时间"
     
     def _check_rate_limit(self, response):
         """检查是否被限流"""
@@ -531,6 +598,7 @@ class ETFOptionCollector:
         self.contract_cache = {}
         self.option_chain_cache = None
         self.last_etf_update = None
+        self.iv_cache = {}  # 缓存各合约的隐含波动率
         
         # 限流控制
         self.akshare_last_call = None
@@ -544,6 +612,18 @@ class ETFOptionCollector:
         self.tick_buffer = []  # Tick 数据缓存（用于生成 K 线）
         
         logger.info("采集器初始化完成（新浪优先模式）")
+    
+    def update_iv_cache(self, ts_code: str, iv: float):
+        """
+        更新合约的隐含波动率缓存
+        
+        Args:
+            ts_code: 合约代码
+            iv: 隐含波动率
+        """
+        if iv and iv > 0:
+            self.iv_cache[ts_code] = iv
+            logger.debug(f"更新 IV 缓存：{ts_code} IV={iv*100:.1f}%")
     
     def _rate_limit_wait(self, last_call: Optional[datetime], 
                         min_interval: float) -> float:
@@ -583,7 +663,7 @@ class ETFOptionCollector:
         # AKShare 限流
         wait_time = self._rate_limit_wait(self.akshare_last_call, 60.0)
         if wait_time > 0:
-            time.sleep(wait_time)
+            time_module.sleep(wait_time)
         
         try:
             df = ak.fund_etf_spot_em()
@@ -699,7 +779,7 @@ class ETFOptionCollector:
         # Tushare 限流
         wait_time = self._rate_limit_wait(self.tushare_last_call, 60.0)
         if wait_time > 0:
-            time.sleep(wait_time)
+            time_module.sleep(wait_time)
         
         try:
             basic = self.pro.opt_basic(ts_code=ts_code)
@@ -745,15 +825,92 @@ class ETFOptionCollector:
     
     def get_option_realtime_price(self, ts_code: str) -> Optional[Dict]:
         """
-        获取期权实时价格（新浪）
+        获取期权实时价格（新浪优先，理论定价备用）
+        
+        数据源优先级:
+        1. 新浪财经（实时，秒级更新）
+        2. Black-76 模型理论定价（基于实时 ETF 价格估算）
         
         Args:
-            ts_code: 合约代码
+            ts_code: 合约代码（如：10007478.SZSE）
             
         Returns:
             实时价格数据
         """
-        return self.sina.get_option_price(ts_code)
+        # 1. 优先使用新浪
+        logger.debug(f"尝试从新浪获取期权价格：{ts_code}")
+        price_data = self.sina.get_option_price(ts_code)
+        
+        if price_data:
+            logger.debug(f"新浪获取成功：{ts_code} = {price_data.get('last_price', 0):.4f} 元")
+            return price_data
+        
+        # 2. 新浪失败，使用 Black-76 模型估算理论价格
+        logger.warning(f"新浪获取失败，使用 Black-76 模型估算：{ts_code}")
+        
+        try:
+            # 获取合约信息
+            contract_info = self.contract_cache.get(ts_code, {}).get('info', {})
+            if not contract_info:
+                logger.error(f"未找到合约信息：{ts_code}")
+                return None
+            
+            # 获取实时 ETF 价格
+            etf_price = self.get_etf_price()
+            if etf_price is None:
+                logger.error("无法获取 ETF 价格，无法估算期权价格")
+                return None
+            
+            # 提取合约参数
+            K = contract_info.get('strike_price', 0)
+            exp_date = contract_info.get('exp_date', '')
+            call_or_put = contract_info.get('call_or_put', '')
+            
+            # 计算到期时间
+            try:
+                expiry_date = datetime.strptime(exp_date, '%Y%m%d')
+                t = max((expiry_date - datetime.now()).days / 365.0, 0.001)
+            except:
+                logger.error(f"到期日解析失败：{exp_date}")
+                return None
+            
+            # 确定波动率（使用缓存的 IV 或默认值）
+            sigma = self.iv_cache.get(ts_code, 0.35)  # 默认 35%
+            
+            # Black-76 模型计算理论价格
+            F = etf_price
+            flag = 'c' if call_or_put == 'C' else 'p'
+            theoretical_price = self.pricer.black_price(flag, F, K, t, sigma)
+            
+            # 计算 Greeks
+            greeks = self.pricer.calculate_greeks(flag, F, K, t, sigma)
+            
+            # 构建价格数据（理论价格）
+            price_data = {
+                'ts_code': ts_code,
+                'bid_price': theoretical_price * 0.95,  # 估算买一价
+                'ask_price': theoretical_price * 1.05,  # 估算卖一价
+                'last_price': theoretical_price,
+                'volume': 0,  # 无法估算
+                'open_interest': 0,  # 无法估算
+                'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'source': 'black76_theoretical',
+                'etf_price': etf_price,
+                'sigma': sigma,
+                'greeks': greeks
+            }
+            
+            logger.info(
+                f"理论定价成功：{ts_code} 理论价={theoretical_price:.4f} 元 "
+                f"(ETF={etf_price:.3f}, IV={sigma*100:.1f}%, Δ={greeks['delta']:.3f})"
+            )
+            return price_data
+            
+        except Exception as e:
+            logger.error(f"理论定价失败：{e}")
+            import traceback
+            traceback.print_exc()
+            return None
     
     def estimate_option_price(self, ts_code: str, 
                              use_market_price: bool = True) -> Optional[Dict]:
@@ -808,11 +965,13 @@ class ETFOptionCollector:
                 sigma = self.pricer.implied_volatility(market_price, F, K, t, flag)
                 if not np.isnan(sigma):
                     logger.info(f"从市场价反推 IV: {sigma*100:.2f}%")
+                    # 更新 IV 缓存
+                    self.update_iv_cache(ts_code, sigma)
                 else:
                     sigma = 0.35
             else:
-                # 使用默认波动率
-                sigma = 0.35
+                # 使用默认波动率或缓存的 IV
+                sigma = self.iv_cache.get(ts_code, 0.35)
             
             # 6. 计算理论价格
             theoretical_price = self.pricer.black_price(flag, F, K, t, sigma)
@@ -916,15 +1075,25 @@ def main():
     try:
         while True:
             iteration += 1
+            current_time_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            
+            # 检查是否应该跳过采集
+            should_skip, skip_reason = collector.should_skip_collection()
+            if should_skip:
+                logger.info(f"⏸️ 跳过采集 - {skip_reason} [{current_time_str}]")
+                # 等待 1 分钟后再次检查
+                time_module.sleep(60)
+                continue
+            
             logger.info(f"\n{'='*60}")
-            logger.info(f"第{iteration}次采集 - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+            logger.info(f"第{iteration}次采集 - {current_time_str}")
             logger.info(f"{'='*60}")
             
             # 1. 获取 ETF 价格
             etf_price = collector.get_etf_price()
             if etf_price is None:
                 logger.error("ETF 价格获取失败，跳过本次循环")
-                time.sleep(60)
+                time_module.sleep(60)
                 continue
             
             # 2. 对每个合约进行定价
