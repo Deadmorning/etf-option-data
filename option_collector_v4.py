@@ -265,67 +265,88 @@ class SinaOptionAPI:
     
     def get_option_chain(self, etf_code: str = "159915") -> Optional[List[Dict]]:
         """
-        从新浪获取期权合约链（所有认购/认沽合约）
+        从 AKShare 获取期权合约链（新浪接口已废弃）
         
         Args:
             etf_code: ETF 代码
             
         Returns:
-            合约列表，包含基本信息和实时行情
+            合约列表，包含基本信息
         """
-        self._rate_limit()
+        # 不调用 _rate_limit，因为使用 AKShare
         
         try:
-            # 新浪期权列表接口
-            # 认购期权
-            url_call = f"http://www.optionforum.sina.com.cn/option/data/fund_option.php?symbol={etf_code}&type=call"
-            # 认沽期权
-            url_put = f"http://www.optionforum.sina.com.cn/option/data/fund_option.php?symbol={etf_code}&type=put"
+            # 使用 AKShare 获取深交所期权数据
+            df = ak.option_current_day_szse()
+            
+            if df.empty:
+                logger.warning("AKShare 未获取到深交所期权数据")
+                return None
+            
+            # 筛选目标 ETF 的合约
+            # 列名：'标的证券简称 (代码)'
+            col_underlying = df.columns[4]  # 标的证券简称 (代码)
+            col_type = df.columns[5]  # 合约类型
+            col_strike = df.columns[6]  # 行权价
+            col_exp = df.columns[10]  # 到期日
+            col_code = df.columns[2]  # 合约代码
+            
+            # 筛选
+            underlying_filter = df[col_underlying].str.contains(etf_code, na=False)
+            df_filtered = df[underlying_filter]
+            
+            if df_filtered.empty:
+                logger.warning(f"AKShare 未找到 {etf_code} 相关的期权合约")
+                return None
             
             contracts = []
-            
-            for url, option_type in [(url_call, 'call'), (url_put, 'put')]:
+            for _, row in df_filtered.iterrows():
+                # 转换合约类型
+                option_type = 'call' if row[col_type] == '认购' else 'put'
+                
+                # 转换到期日格式
                 try:
-                    response = requests.get(url, timeout=5)
-                    if response.status_code == 200:
-                        data = response.json()
-                        
-                        for item in data.get('data', []):
-                            contract = {
-                                'ts_code': item.get('code', ''),
-                                'name': item.get('name', ''),
-                                'option_type': option_type,
-                                'strike_price': float(item.get('strike_price', 0)),
-                                'exp_date': item.get('expire_date', ''),
-                                'bid_price': float(item.get('bid_price', 0)),
-                                'ask_price': float(item.get('ask_price', 0)),
-                                'last_price': float(item.get('last_price', 0)),
-                                'volume': float(item.get('volume', 0)),
-                                'open_interest': float(item.get('open_interest', 0)),
-                                'change_percent': float(item.get('change_percent', 0)),
-                                'source': 'sina'
-                            }
-                            contracts.append(contract)
-                except Exception as e:
-                    logger.debug(f"获取{option_type}期权列表失败：{e}")
-                    continue
+                    exp_date = row[col_exp].strftime('%Y%m%d') if hasattr(row[col_exp], 'strftime') else str(row[col_exp]).replace('-', '')
+                except:
+                    exp_date = str(row[col_exp])
+                
+                contract = {
+                    'ts_code': row[col_code],
+                    'name': row[df.columns[3]],  # 合约简称
+                    'option_type': option_type,
+                    'strike_price': float(row[col_strike]),
+                    'exp_date': exp_date,
+                    'bid_price': 0,
+                    'ask_price': 0,
+                    'last_price': 0,
+                    'volume': 0,
+                    'open_interest': 0,
+                    'change_percent': 0,
+                    'source': 'akshare_szse'
+                }
+                contracts.append(contract)
             
             if contracts:
-                logger.info(f"新浪获取期权合约链：{len(contracts)} 个合约")
+                logger.info(f"AKShare 获取期权合约链：{len(contracts)} 个合约 ({etf_code})")
                 return contracts
             else:
                 return None
                 
         except Exception as e:
-            logger.debug(f"新浪获取期权合约链失败：{e}")
+            logger.error(f"AKShare 获取期权合约链失败：{e}")
+            import traceback
+            traceback.print_exc()
             return None
     
     def get_option_price(self, ts_code: str) -> Optional[Dict]:
         """
         从新浪获取单个期权合约实时价格（带重试）
         
+        接口格式：CON_OP_{合约编码}
+        例如：CON_OP_90006465 → 159915C2606M003200
+        
         Args:
-            ts_code: 合约代码（如：10007478.SZSE）
+            ts_code: 合约代码（如：159915C2606M003200）
             
         Returns:
             期权价格数据
@@ -336,9 +357,32 @@ class SinaOptionAPI:
             self._rate_limit()
             
             try:
-                # 转换代码格式
-                sina_code = ts_code.replace('.SZSE', '').replace('.SHSE', '')
-                url = f"{self.base_url}op_{sina_code}"
+                # 从缓存文件加载合约编码映射
+                if not hasattr(self, '_contract_code_map'):
+                    try:
+                        import os
+                        map_file = 'cache/contract_code_map.json'
+                        if os.path.exists(map_file):
+                            with open(map_file, 'r', encoding='utf-8') as f:
+                                map_data = json.load(f)
+                                self._contract_code_map = map_data.get('contracts', {})
+                                logger.debug(f"加载合约编码映射：{len(self._contract_code_map)} 个")
+                        else:
+                            self._contract_code_map = {}
+                    except Exception as e:
+                        logger.warning(f"加载合约编码映射失败：{e}")
+                        self._contract_code_map = {}
+                
+                # 获取合约编码
+                contract_info = self._contract_code_map.get(ts_code, {})
+                sina_code = contract_info.get('contract_num', '')
+                
+                if not sina_code:
+                    logger.debug(f"未找到合约编码：{ts_code}，使用理论定价")
+                    return None
+                
+                # 新浪期权实时接口：CON_OP_{合约编码}
+                url = f"{self.base_url}CON_OP_{sina_code}"
                 
                 response = self.session.get(url, headers=self.headers, timeout=5)
                 
@@ -351,7 +395,7 @@ class SinaOptionAPI:
                 
                 if response.status_code == 200:
                     data_str = response.text
-                    if '=' in data_str:
+                    if '=' in data_str and len(data_str.split('=')) > 1:
                         data = data_str.split('=')[1].strip('"').split(',')
                         if len(data) > 10:
                             price_data = {
@@ -375,6 +419,7 @@ class SinaOptionAPI:
                 # 请求失败
                 self.fail_count += 1
                 self.consecutive_fails += 1
+                logger.debug(f"新浪期权价格获取失败（尝试{attempt+1}/{max_retries}）")
                 
             except Exception as e:
                 self.fail_count += 1
@@ -687,12 +732,12 @@ class ETFOptionCollector:
     
     def get_option_chain_sina(self) -> Optional[List[Dict]]:
         """
-        从新浪获取期权合约链（包含基本信息和实时行情）
+        从 AKShare 获取期权合约链（新浪接口已废弃）
         
         Returns:
             合约列表
         """
-        logger.info("从新浪获取期权合约链...")
+        logger.info("从 AKShare 获取期权合约链...")
         option_chain = self.sina.get_option_chain(self.etf_code)
         
         if option_chain:
@@ -700,7 +745,7 @@ class ETFOptionCollector:
             
             # 缓存合约基本信息
             for contract in option_chain:
-                ts_code = f"{contract['ts_code']}.SZSE"
+                ts_code = contract['ts_code']  # AKShare 返回的已经是完整代码
                 self.contract_cache[ts_code] = {
                     'info': {
                         'ts_code': ts_code,
@@ -710,10 +755,10 @@ class ETFOptionCollector:
                         'call_or_put': 'C' if contract['option_type'] == 'call' else 'P'
                     },
                     'time': datetime.now(),
-                    'source': 'sina'
+                    'source': contract.get('source', 'akshare')
                 }
             
-            logger.info(f"新浪期权合约链：{len(option_chain)} 个合约")
+            logger.info(f"AKShare 期权合约链：{len(option_chain)} 个合约")
             return option_chain
         
         return None

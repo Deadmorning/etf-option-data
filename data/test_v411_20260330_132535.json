@@ -1,0 +1,93 @@
+{
+  "test_time": "2026-03-30 13:25:35",
+  "version": "v4.1.1",
+  "etf_price": 3.261,
+  "total_contracts": 88,
+  "atm_contracts": 16,
+  "contracts": [
+    {
+      "ts_code": "159915C2606M003200",
+      "name": "创业板ETF购6月3200",
+      "option_type": "认购",
+      "strike_price": 3.2,
+      "exp_date": "20260624",
+      "theoretical_price": 0.24782477454006124,
+      "delta": 0.5744387833197035,
+      "gamma": 0.7063769459050006,
+      "theta": -0.0012435503503871437,
+      "vega": 0.006122548300063994,
+      "sigma": 0.35,
+      "data_source": "black76_theoretical"
+    },
+    {
+      "ts_code": "159915C2606M003300",
+      "name": "创业板ETF购6月3300",
+      "option_type": "认购",
+      "strike_price": 3.3,
+      "exp_date": "20260624",
+      "theoretical_price": 0.2006565706617745,
+      "delta": 0.502674786483931,
+      "gamma": 0.7200403343279547,
+      "theta": -0.001271163269016564,
+      "vega": 0.006240976224484567,
+      "sigma": 0.35,
+      "data_source": "black76_theoretical"
+    },
+    {
+      "ts_code": "159915P2606M003200",
+      "name": "创业板ETF沽6月3200",
+      "option_type": "认沽",
+      "strike_price": 3.2,
+      "exp_date": "20260624",
+      "theoretical_price": 0.18717887974048547,
+      "delta": -0.4197562133946542,
+      "gamma": 0.7063769459050006,
+      "theta": -0.0012477041787980737,
+      "vega": 0.006122548300063994,
+      "sigma": 0.35,
+      "data_source": "black76_theoretical"
+    },
+    {
+      "ts_code": "159915P2606M003300",
+      "name": "创业板ETF沽6月3300",
+      "option_type": "认沽",
+      "strike_price": 3.3,
+      "exp_date": "20260624",
+      "theoretical_price": 0.23943017553363416,
+      "delta": -0.49152021023042675,
+      "gamma": 0.7200403343279547,
+      "theta": -0.0012685075426554777,
+      "vega": 0.006240976224484567,
+      "sigma": 0.35,
+      "data_source": "black76_theoretical"
+    },
+    {
+      "ts_code": "159915C2609M003200",
+      "name": "创业板ETF购9月3200",
+      "option_type": "认购",
+      "strike_price": 3.2,
+      "exp_date": "20260923",
+      "theoretical_price": 0.3397740132942363,
+      "delta": 0.5720156156038357,
+      "gamma": 0.48756005328816593,
+      "theta": -0.0008467752643983651,
+      "vega": 0.0087501915684455,
+      "sigma": 0.35,
+      "data_source": "black76_theoretical"
+    },
+    {
+      "ts_code": "159915C2609M003300",
+      "name": "创业板ETF购9月3300",
+      "option_type": "认购",
+      "strike_price": 3.3,
+      "exp_date": "20260923",
+      "theoretical_price": 0.2945976612790117,
+      "delta": 0.5226013864717468,
+      "gamma": 0.49602245133369927,
+      "theta": -0.0008649706243773254,
+      "vega": 0.00890206538076353,
+      "sigma": 0.35,
+      "data_source": "black76_theoretical"
+    }
+  ]
+}
